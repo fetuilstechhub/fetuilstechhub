@@ -19,7 +19,27 @@ export const teamLabel = (id) => TEAMS.find((t) => t.id === id)?.label ?? id;
 export const STATUSES = ['new', 'shortlisted', 'interview', 'accepted', 'rejected', 'withdrawn'];
 // Only applicants selected for the next phase can be contacted.
 export const CONTACTABLE = ['shortlisted', 'interview', 'accepted'];
-export const RUBRIC_KEYS = ['commitment', 'skill', 'reliability', 'teamwork', 'evidence'];
+// Where applicants' replies go when the Lead hasn't set a reply-to address in Templates.
+export const DEFAULT_REPLY_TO = 'fetuilstechhub@gmail.com';
+
+// Whether an applicant has been messaged for the stage they are at now, from their activity log.
+// A message for this stage or a later one counts (someone invited to interview doesn't also need
+// the shortlist message). A message with a custom template counts if it was sent after they last
+// moved to this stage. Returns null for stages that are never messaged, so the stored value stays.
+export function stageContact(status, activity) {
+  const stage = CONTACTABLE.indexOf(status);
+  if (stage < 0) return null;
+  const time = (iso) => Date.parse(iso) || 0;
+  const movedAt = Math.max(0, ...activity.filter((e) => e.kind === 'status' && e.to_value === status).map((e) => time(e.created_at)));
+  const sent = activity
+    .filter((e) => e.kind === 'message' && !e.undone)
+    .filter((e) => (CONTACTABLE.includes(e.template_id) ? CONTACTABLE.indexOf(e.template_id) >= stage : time(e.created_at) > movedAt))
+    .map((e) => e.created_at)
+    .sort((a, b) => time(a) - time(b));
+  return { contacted: sent.length > 0, last_contacted_at: sent.at(-1) ?? null };
+}
+
+export const RUBRIC_KEYS =['commitment', 'skill', 'reliability', 'teamwork', 'evidence'];
 export const TRACKS = ['', 'innovation', 'training'];
 
 export const DEFAULT_SETTINGS = {
@@ -74,7 +94,8 @@ export const escapeHtml = (value) =>
   String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 // A plain, branded email around the lead's message. Links in the text become clickable.
-export function messageEmailHtml({ body, frontendUrl }) {
+// The footer says where to write, because some email providers drop the reply-to address.
+export function messageEmailHtml({ body, frontendUrl, replyTo = DEFAULT_REPLY_TO }) {
   const paragraphs = escapeHtml(body)
     .replace(/https?:\/\/[^\s<]+[^\s<.,;:!?)]/g, (url) => `<a href="${url}" style="color:#E8481C;">${url}</a>`)
     .split(/\n{2,}/)
@@ -84,5 +105,6 @@ export function messageEmailHtml({ body, frontendUrl }) {
 <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;padding:24px;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#0B1F3F;">
   <img src="${escapeHtml(frontendUrl)}/logo.png" alt="FETUILS TechHub" height="40" style="display:block;height:40px;border:0;margin-bottom:18px;">
   ${paragraphs}
+  <p style="margin:18px 0 0;padding-top:14px;border-top:1px solid #e2e8f0;font-size:13px;color:#475569;">To reply, email <a href="mailto:${escapeHtml(replyTo)}" style="color:#E8481C;">${escapeHtml(replyTo)}</a>.</p>
 </div></body></html>`;
 }

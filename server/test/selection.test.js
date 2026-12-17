@@ -8,6 +8,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createFakeServices, emptyState } from './fake-services.js';
 import { hoursBucket, onSiteBucket, parseCsv, parseTimestamp, phoneForWhatsApp, teamForRole } from '../selection/importer.js';
+import { stageContact } from '../selection/rules.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 18817;
@@ -308,4 +309,51 @@ test('email all: sends to selected applicants only, each checked on the server',
   assert.equal(design.body.results[0].reason, 'Not selected');
   const tooMany = Array.from({ length: 26 }, () => ({ id: bayo.id, subject: 's', body: 'b' }));
   assert.equal((await call('contact-bulk', { token: admin, body: { messages: tooMany } })).status, 400);
+});
+
+test('messaged means messaged for the current stage', () => {
+  const msg = (template_id, created_at) => ({ kind: 'message', template_id, created_at, undone: false });
+  const move = (to_value, created_at) => ({ kind: 'status', to_value, created_at });
+  const shortlistOnly = [move('shortlisted', '2026-11-20T10:00:00Z'), msg('shortlisted', '2026-11-21T10:00:00Z')];
+  assert.equal(stageContact('shortlisted', shortlistOnly).contacted, true);
+  assert.equal(stageContact('interview', [...shortlistOnly, move('interview', '2026-12-01T10:00:00Z')]).contacted, false, 'shortlist message does not cover the interview');
+  assert.equal(stageContact('shortlisted', [msg('interview', '2026-11-21T10:00:00Z')]).contacted, true, 'an interview invite covers the shortlist stage');
+  assert.equal(stageContact('accepted', [msg('interview', '2026-11-21T10:00:00Z')]).contacted, false);
+  const custom = [move('interview', '2026-12-01T10:00:00Z'), msg('reminder', '2026-11-30T10:00:00Z')];
+  assert.equal(stageContact('interview', custom).contacted, false, 'a custom message before the move does not count');
+  assert.equal(stageContact('interview', [...custom, msg('reminder', '2026-12-02T10:00:00Z')]).last_contacted_at, '2026-12-02T10:00:00Z');
+  assert.equal(stageContact('interview', [{ ...msg('interview', '2026-12-02T10:00:00Z'), undone: true }]).contacted, false, 'undone messages do not count');
+  assert.equal(stageContact('rejected', shortlistOnly), null);
+});
+
+test('moving shortlisted people to Interview puts them in the interview queue, and replies reach the hub', async () => {
+  const sales = await signIn('sales@hub.local', 'sales-pass-2026');
+  const apps = (await call('applications', { token: admin })).body.applications;
+  const bayo = apps.find((a) => a.applicant_email === 'bayo@gmail.com');
+  const pat = apps.find((a) => a.applicant_email === 'p1@gmail.com');
+  assert.equal(bayo.status, 'shortlisted');
+  assert.equal(bayo.contacted, true, 'got the shortlist email in the test above');
+
+  assert.equal((await call('applications/move', { token: sales, body: { from: 'shortlisted', to: 'nope', ids: [bayo.id] } })).status, 400);
+  const moved = await call('applications/move', { token: sales, body: { from: 'shortlisted', to: 'interview', by: 'Tolu', ids: [bayo.id, pat.id] } });
+  assert.equal(moved.status, 200);
+  assert.deepEqual(moved.body.applications.map((a) => a.id), [bayo.id], 'another team is never moved');
+  assert.equal(moved.body.applications[0].status, 'interview');
+  assert.equal(moved.body.applications[0].contacted, false, 'ready for the interview message');
+  assert.equal(state.sel_activity.filter((e) => e.application_id === bayo.id && e.kind === 'status').at(-1).by_name, 'Tolu');
+  const again = await call('applications/move', { token: sales, body: { from: 'shortlisted', to: 'interview', ids: [bayo.id] } });
+  assert.deepEqual(again.body.applications, [], 'already moved');
+  const listed = (await call('applications', { token: sales })).body.applications.find((a) => a.id === bayo.id);
+  assert.equal(listed.contacted, false);
+
+  const before = state.emails.length;
+  const sent = await call('contact-bulk', { token: sales, body: { template_id: 'interview', messages: [{ id: bayo.id, subject: 'Interview', body: 'Come on Monday' }] } });
+  assert.equal(sent.body.results[0].contacted, true);
+  const email = state.emails[before];
+  assert.equal(email.reply_to, 'fetuilstechhub@gmail.com');
+  assert.ok(email.html.includes('To reply, email <a href="mailto:fetuilstechhub@gmail.com"'));
+
+  await call(`applications/${bayo.id}`, { token: admin, method: 'PATCH', body: { status: 'shortlisted' } });
+  const back = await call(`applications/${bayo.id}`, { token: admin, method: 'PATCH', body: { status: 'interview' } });
+  assert.equal(back.body.application.contacted, true, 'not messaged twice after moving back and forth');
 });

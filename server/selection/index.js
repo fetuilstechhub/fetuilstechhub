@@ -6,6 +6,7 @@ import { MIN_PASSWORD, hashPassword, selectionAuth } from './auth.js';
 import { readSheet } from './importer.js';
 import {
   CONTACTABLE,
+  DEFAULT_REPLY_TO,
   DEFAULT_SETTINGS,
   LEAD_TEAM_IDS,
   RUBRIC_KEYS,
@@ -13,6 +14,7 @@ import {
   TEAM_IDS,
   TRACKS,
   messageEmailHtml,
+  stageContact,
 } from './rules.js';
 
 const UUID_RE = /^[0-9a-f-]{36}$/i;
@@ -21,6 +23,7 @@ const UNIQUE_VIOLATION = '23505';
 const PAGE = 1000;
 const CHUNK = 200;
 const BULK_MAX = 25;
+const MOVE_MAX = 200;
 
 const text = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
 const oneLine = (value, max) => text(value, max).replace(/[\r\n]+/g, ' ');
@@ -84,6 +87,25 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
     return data;
   }
 
+  // Sets "contacted" to mean messaged for the stage each applicant is at now (see stageContact).
+  async function withStageContact(rows) {
+    if (!rows.length) return rows;
+    const log = new Map();
+    for (const part of chunks(rows.map((r) => r.id), CHUNK)) {
+      const entries = await fetchAll(() =>
+        supabase
+          .from('sel_activity')
+          .select('id,application_id,kind,template_id,to_value,undone,created_at')
+          .in('application_id', part)
+          .in('kind', ['message', 'status'])
+          .order('created_at', { ascending: true }),
+      );
+      for (const e of entries) log.set(e.application_id, [...(log.get(e.application_id) ?? []), e]);
+    }
+    return rows.map((r) => ({ ...r, ...stageContact(r.status, log.get(r.id) ?? []) }));
+  }
+  const oneWithStage = async (row) => (await withStageContact([row]))[0];
+
   async function loadSettings() {
     const { data, error } = await supabase.from('sel_settings').select('*').eq('key', 'app').maybeSingle();
     if (error) throw new Error(`Settings lookup failed: ${error.message}`);
@@ -92,6 +114,8 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
     const custom = (saved.templates ?? []).filter((s) => !DEFAULT_SETTINGS.templates.some((t) => t.id === s.id));
     return { ...DEFAULT_SETTINGS, ...saved, templates: [...templates, ...custom] };
   }
+
+  const replyAddress = (settings) => (EMAIL_RE.test(settings.reply_to_email) ? settings.reply_to_email : DEFAULT_REPLY_TO);
 
   // ---- Sign-in
 
@@ -106,7 +130,8 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
     const rows = await fetchAll(() =>
       supabase.from('sel_applications').select('*').in('team', teams).order('submitted_at', { ascending: true }),
     );
-    return res.json({ applications: rows.map((r) => forViewer(r, req.login)) });
+    const staged = await withStageContact(rows);
+    return res.json({ applications: staged.map((r) => forViewer(r, req.login)) });
   });
 
   route('get', '/applications/:id', async (req, res) => {
@@ -118,7 +143,7 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
       .eq('application_id', application.id)
       .order('created_at', { ascending: false });
     if (error) throw new Error(`Activity lookup failed: ${error.message}`);
-    return res.json({ application: forViewer(application, req.login), activity: data });
+    return res.json({ application: forViewer({ ...application, ...stageContact(application.status, data) }, req.login), activity: data });
   });
 
   route('patch', '/applications/:id', async (req, res) => {
@@ -189,13 +214,13 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
       }
     }
 
-    if (!Object.keys(changes).length) return res.json({ application: forViewer(application, req.login) });
+    if (!Object.keys(changes).length) return res.json({ application: forViewer(await oneWithStage(application), req.login) });
     changes.updated_at = new Date().toISOString();
     changes.updated_by = [base.by_login, base.by_name].filter(Boolean).join(': ');
     const { data, error } = await supabase.from('sel_applications').update(changes).eq('id', application.id).select();
     if (error) throw new Error(`Update failed: ${error.message}`);
     await logActivity(activity);
-    return res.json({ application: forViewer(data[0], req.login) });
+    return res.json({ application: forViewer(await oneWithStage(data[0]), req.login) });
   });
 
   // Shares a team's unreviewed applicants evenly between its leads, in the order they applied.
@@ -258,8 +283,8 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
         await sendEmail({
           to: application.applicant_email,
           subject,
-          html: messageEmailHtml({ body: message, frontendUrl }),
-          ...(EMAIL_RE.test(settings.reply_to_email) ? { reply_to: settings.reply_to_email } : {}),
+          html: messageEmailHtml({ body: message, frontendUrl, replyTo: replyAddress(settings) }),
+          reply_to: replyAddress(settings),
         });
       } catch (err) {
         console.error('[SELECTION] Email failed for', application.id, err.message);
@@ -273,7 +298,8 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
     ]);
     const { error } = await supabase.from('sel_applications').update({ contacted: true, last_contacted_at: now }).eq('id', application.id);
     if (error) throw new Error(`Contact update failed: ${error.message}`);
-    return res.json({ activity: entry, contacted: true, last_contacted_at: now });
+    const { contacted, last_contacted_at } = await oneWithStage(application);
+    return res.json({ activity: entry, contacted, last_contacted_at });
   }, { max: 300 });
 
   // Emails many selected applicants at once. Each message is already personalised by the page;
@@ -288,7 +314,7 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
     if (error) throw new Error(`Applicants lookup failed: ${error.message}`);
     const byId = new Map(rows.map((r) => [r.id, r]));
     const settings = await loadSettings();
-    const replyTo = EMAIL_RE.test(settings.reply_to_email) ? { reply_to: settings.reply_to_email } : {};
+    const replyTo = replyAddress(settings);
     const templateId = oneLine(req.body?.template_id, 60);
     const results = [];
 
@@ -308,7 +334,7 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
       }
       try {
         // One at a time keeps within the email provider's sending speed.
-        await sendEmail({ to: app.applicant_email, subject, html: messageEmailHtml({ body: message, frontendUrl }), ...replyTo });
+        await sendEmail({ to: app.applicant_email, subject, html: messageEmailHtml({ body: message, frontendUrl, replyTo }), reply_to: replyTo });
       } catch (err) {
         console.error('[SELECTION] Bulk email failed for', app.id, err.message);
         results.push({ id: app.id, name, ok: false, reason: 'Email could not be sent' });
@@ -318,10 +344,52 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
       await logActivity([{ application_id: app.id, kind: 'message', channel: 'email', template_id: templateId, text: message, ...who(req) }]);
       const { error: updateError } = await supabase.from('sel_applications').update({ contacted: true, last_contacted_at: now }).eq('id', app.id);
       if (updateError) console.error('[SELECTION] Contact update failed', updateError.message);
-      results.push({ id: app.id, name, ok: true, last_contacted_at: now });
+      const staged = await oneWithStage(app);
+      results.push({ id: app.id, name, ok: true, contacted: staged.contacted, last_contacted_at: staged.last_contacted_at ?? now });
     }
     return res.json({ results });
   }, { max: 100 });
+
+  // Moves many applicants from one stage to the next in one go, for example everyone
+  // shortlisted to Interview. Only applicants still at "from" are moved, so a stale list is safe.
+  route('post', '/applications/move', async (req, res) => {
+    const { from, to } = req.body ?? {};
+    if (!STATUSES.includes(from) || !STATUSES.includes(to) || from === to) return res.status(400).json({ error: 'Pick where to move them.' });
+    if (!isAdmin(req.login) && (from === 'accepted' || to === 'accepted')) {
+      const settings = await loadSettings();
+      if (!settings.leads_can_accept) {
+        return res.status(403).json({ error: 'Only the Lead or Co-lead can accept applicants. Move them to Interview and tell the Lead.' });
+      }
+    }
+    const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).filter((id) => typeof id === 'string' && UUID_RE.test(id)))];
+    if (!ids.length) return res.status(400).json({ error: 'Tick at least one person.' });
+    if (ids.length > MOVE_MAX) return res.status(400).json({ error: `Move at most ${MOVE_MAX} at a time.` });
+    const rows = [];
+    for (const part of chunks(ids, CHUNK)) {
+      const { data, error } = await supabase.from('sel_applications').select('*').in('id', part);
+      if (error) throw new Error(`Applicants lookup failed: ${error.message}`);
+      rows.push(...data);
+    }
+    const movable = rows.filter((r) => canSee(req.login, r.team) && r.status === from);
+    if (!movable.length) return res.json({ applications: [] });
+    const now = new Date().toISOString();
+    const base = who(req);
+    const updatedBy = [base.by_login, base.by_name].filter(Boolean).join(': ');
+    const moved = [];
+    for (const part of chunks(movable.map((r) => r.id), CHUNK)) {
+      const { data, error } = await supabase
+        .from('sel_applications')
+        .update({ status: to, updated_at: now, updated_by: updatedBy })
+        .in('id', part)
+        .eq('status', from)
+        .select();
+      if (error) throw new Error(`Move failed: ${error.message}`);
+      moved.push(...data);
+    }
+    await logActivity(moved.map((r) => ({ application_id: r.id, kind: 'status', from_value: from, to_value: to, ...base })));
+    const staged = await withStageContact(moved);
+    return res.json({ applications: staged.map((r) => forViewer(r, req.login)) });
+  }, { max: 60 });
 
   // Takes back a WhatsApp or Copy log that was opened by mistake. Sent emails stay on record.
   route('post', '/activity/:id/undo', async (req, res) => {
@@ -338,10 +406,11 @@ export function selectionRouter({ supabase, limiter, sendEmail, tokenSecret, fro
     const { data: messages, error: listError } = await supabase.from('sel_activity').select('*').eq('application_id', application.id);
     if (listError) throw new Error(listError.message);
     const left = messages.filter((m) => m.kind === 'message' && !m.undone && m.id !== entry.id).map((m) => m.created_at).sort();
-    const contact = { contacted: left.length > 0, last_contacted_at: left.at(-1) ?? null };
-    const { error: updateError } = await supabase.from('sel_applications').update(contact).eq('id', application.id);
+    const stored = { contacted: left.length > 0, last_contacted_at: left.at(-1) ?? null };
+    const { error: updateError } = await supabase.from('sel_applications').update(stored).eq('id', application.id);
     if (updateError) throw new Error(updateError.message);
-    return res.json(contact);
+    const others = messages.filter((m) => m.id !== entry.id);
+    return res.json(stageContact(application.status, others) ?? stored);
   });
 
   // ---- Settings and templates
